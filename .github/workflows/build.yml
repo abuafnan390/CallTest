@@ -1,0 +1,161 @@
+name: Build call test APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/imran/calltest
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "CallTest"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.imran.calltest'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.imran.calltest'
+                  minSdk 31
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+              implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:4.3'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Call Test">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/imran/calltest/MainActivity.java <<'EOF'
+          package com.imran.calltest;
+
+          import android.app.Activity;
+          import android.content.pm.PackageManager;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.IBinder;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import org.lsposed.hiddenapibypass.HiddenApiBypass;
+          import rikka.shizuku.Shizuku;
+          import rikka.shizuku.ShizukuBinderWrapper;
+          import rikka.shizuku.SystemServiceHelper;
+
+          public class MainActivity extends Activity {
+              private TextView out;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  HiddenApiBypass.addHiddenApiExemptions("");
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 60, 40, 40);
+                  Button button = new Button(this);
+                  button.setText("Test");
+                  button.setOnClickListener(v -> test());
+                  out = new TextView(this);
+                  out.setTextSize(18);
+                  out.setTextIsSelectable(true);
+                  box.addView(button);
+                  box.addView(out);
+                  setContentView(box);
+              }
+
+              private void test() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          out.setText("Shizuku is not running. Start it first.");
+                          return;
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          Shizuku.requestPermission(1);
+                          out.setText("Allow Shizuku access, then tap Test again.");
+                          return;
+                      }
+                      AudioManager am = getSystemService(AudioManager.class);
+                      String text = "Model: " + Build.MODEL
+                              + "\nAndroid: " + Build.VERSION.RELEASE
+                              + "\nIn SIM call: " + (am.getMode() == AudioManager.MODE_IN_CALL);
+                      IBinder binder = new ShizukuBinderWrapper(
+                              SystemServiceHelper.getSystemService("audio"));
+                      Object service = Class.forName("android.media.IAudioService$Stub")
+                              .getMethod("asInterface", IBinder.class)
+                              .invoke(null, binder);
+                      Object result = service.getClass()
+                              .getMethod("isPstnCallAudioInterceptable")
+                              .invoke(service);
+                      out.setText(text + "\nCall injection reported: " + result);
+                  } catch (Throwable e) {
+                      Throwable cause = e.getCause() != null ? e.getCause() : e;
+                      out.setText("Error: " + cause);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CallTest-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
