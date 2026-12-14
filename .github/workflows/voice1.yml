@@ -1,0 +1,369 @@
+name: Build voice 1 APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/imran/tonetest
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ToneTest"
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.imran.tonetest'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.imran.voice1'
+                  minSdk 33
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies {
+              implementation 'dev.rikka.shizuku:api:13.1.5'
+              implementation 'dev.rikka.shizuku:provider:13.1.5'
+              implementation 'org.lsposed.hiddenapibypass:hiddenapibypass:4.3'
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Voice 1">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/imran/tonetest/ToneService.java <<'EOF'
+          package com.imran.tonetest;
+
+          import android.app.Application;
+          import android.content.AttributionSource;
+          import android.content.Context;
+          import android.content.ContextWrapper;
+          import android.media.AudioRecord;
+          import android.media.MediaRecorder;
+          import android.media.AudioFormat;
+          import android.media.AudioManager;
+          import android.media.AudioTrack;
+          import android.os.Binder;
+          import android.os.Parcel;
+          import android.os.RemoteException;
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import org.lsposed.hiddenapibypass.HiddenApiBypass;
+
+          public class ToneService extends Binder {
+              private static final int RATE = 16000;
+              private final Context context;
+
+              public ToneService(Context context) {
+                  this.context = context;
+                  HiddenApiBypass.addHiddenApiExemptions("");
+              }
+
+              @Override
+              protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                      throws RemoteException {
+                  if (code == 16777115) {
+                      System.exit(0);
+                  }
+                  if (code == 1) {
+                      reply.writeString(set(data.readFloat()));
+                      return true;
+                  }
+                  return super.onTransact(code, data, reply, flags);
+              }
+
+              // Make the process identify itself as the shell, which matches its ID (2000).
+              private Context becomeShell() throws Exception {
+                  Context fake = new ContextWrapper(context.createPackageContext("com.android.shell", 0)) {
+                      @Override public String getPackageName() { return "com.android.shell"; }
+                      @Override public String getOpPackageName() { return "com.android.shell"; }
+                      @Override public Context getApplicationContext() { return this; }
+                      @Override public AttributionSource getAttributionSource() {
+                          return new AttributionSource.Builder(2000)
+                                  .setPackageName("com.android.shell").build();
+                      }
+                  };
+                  Class<?> type = Class.forName("android.app.ActivityThread");
+                  Object thread = type.getMethod("currentActivityThread").invoke(null);
+                  Application app = new Application();
+                  Method attach = ContextWrapper.class.getDeclaredMethod("attachBaseContext", Context.class);
+                  attach.setAccessible(true);
+                  attach.invoke(app, fake);
+                  Field field = type.getDeclaredField("mInitialApplication");
+                  field.setAccessible(true);
+                  field.set(thread, app);
+                  return fake;
+              }
+
+              private volatile float ratio = 0f;
+              private volatile Thread worker;
+              private volatile String status = "Stopped. Your normal voice is being used.";
+
+              private synchronized String set(float value) {
+                  ratio = value;
+                  try {
+                      if (value == 0f) {
+                          if (worker != null) worker.join(1000);
+                          worker = null;
+                          return "Stopped. Your normal voice is being used.";
+                      }
+                      if (worker == null || !worker.isAlive()) {
+                          status = "Starting...";
+                          worker = new Thread(this::stream);
+                          worker.start();
+                      }
+                      Thread.sleep(1500);
+                  } catch (InterruptedException e) {
+                      return "Interrupted";
+                  }
+                  return status;
+              }
+
+              private void stream() {
+                  AudioRecord record = null;
+                  AudioTrack track = null;
+                  try {
+                      Context shell = becomeShell();
+                      AudioManager am = shell.getSystemService(AudioManager.class);
+                      if (am.getMode() != AudioManager.MODE_IN_CALL) {
+                          status = "Not in a SIM call. Start a call first.";
+                          return;
+                      }
+                      AudioFormat in = new AudioFormat.Builder()
+                              .setSampleRate(RATE)
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                              .build();
+                      record = new AudioRecord.Builder()
+                              .setContext(shell)
+                              .setAudioSource(MediaRecorder.AudioSource.MIC)
+                              .setAudioFormat(in)
+                              .setBufferSizeInBytes(6400)
+                              .build();
+                      AudioFormat out = new AudioFormat.Builder()
+                              .setSampleRate(RATE)
+                              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                              .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                              .build();
+                      track = (AudioTrack) AudioManager.class
+                              .getMethod("getCallUplinkInjectionAudioTrack", AudioFormat.class)
+                              .invoke(am, out);
+                      record.startRecording();
+                      track.play();
+
+                      // Pitch shifter: two overlapping read points on a ring buffer.
+                      float[] ring = new float[4096];
+                      short[] chunk = new short[320];
+                      int pos = 0;
+                      float phase = 0f;
+                      final int window = 800;
+                      while (ratio != 0f && am.getMode() == AudioManager.MODE_IN_CALL) {
+                          int n = record.read(chunk, 0, chunk.length);
+                          if (n <= 0) {
+                              status = "Microphone read failed: " + n;
+                              break;
+                          }
+                          float r = ratio;
+                          int peak = 0;
+                          for (int i = 0; i < n; i++) {
+                              peak = Math.max(peak, Math.abs(chunk[i]));
+                              ring[pos] = chunk[i];
+                              float a = read(ring, pos, phase * window);
+                              float second = (phase + 0.5f) % 1f;
+                              float b = read(ring, pos, second * window);
+                              float ga = (float) Math.sin(Math.PI * phase);
+                              float gb = (float) Math.sin(Math.PI * second);
+                              float v = a * ga * ga + b * gb * gb;
+                              chunk[i] = (short) Math.max(-32768, Math.min(32767, v));
+                              phase += (1f - r) / window;
+                              phase -= (float) Math.floor(phase);
+                              pos = (pos + 1) % ring.length;
+                          }
+                          track.write(chunk, 0, n);
+                          status = "Running. Mic level: " + peak + " (0 means silent)";
+                      }
+                  } catch (Throwable e) {
+                      status = "Error: " + why(e);
+                  } finally {
+                      if (record != null) record.release();
+                      if (track != null) track.release();
+                  }
+              }
+
+              private static float read(float[] ring, int pos, float delay) {
+                  float at = pos - delay - 1f;
+                  if (at < 0) at += ring.length;
+                  int i = (int) at;
+                  float f = at - i;
+                  return ring[i % ring.length] * (1 - f) + ring[(i + 1) % ring.length] * f;
+              }
+
+              private static String why(Throwable e) {
+                  Throwable c = e.getCause() != null ? e.getCause() : e;
+                  return c.toString();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/imran/tonetest/MainActivity.java <<'EOF'
+          package com.imran.tonetest;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.ServiceConnection;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.os.IBinder;
+          import android.os.Parcel;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import rikka.shizuku.Shizuku;
+
+          public class MainActivity extends Activity {
+              private TextView out;
+              private IBinder service;
+              private float wanted;
+
+              private final ServiceConnection connection = new ServiceConnection() {
+                  @Override
+                  public void onServiceConnected(ComponentName name, IBinder binder) {
+                      service = binder;
+                      send();
+                  }
+
+                  @Override
+                  public void onServiceDisconnected(ComponentName name) {
+                      service = null;
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 60, 40, 40);
+                  String[] names = {"Female voice", "Child voice", "Natural (stop)"};
+                  float[] ratios = {1.5f, 1.8f, 0f};
+                  for (int i = 0; i < names.length; i++) {
+                      float value = ratios[i];
+                      Button button = new Button(this);
+                      button.setText(names[i]);
+                      button.setOnClickListener(v -> { wanted = value; start(); });
+                      box.addView(button);
+                  }
+                  out = new TextView(this);
+                  out.setTextSize(12);
+                  out.setTextIsSelectable(true);
+                  box.addView(out);
+                  setContentView(box);
+              }
+
+              private void start() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          out.setText("Shizuku is not running. Start it first.");
+                          return;
+                      }
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
+                          Shizuku.requestPermission(1);
+                          out.setText("Allow Shizuku access, then tap again.");
+                          return;
+                      }
+                      out.setText("Working...");
+                      if (service != null) {
+                          send();
+                          return;
+                      }
+                      Shizuku.bindUserService(new Shizuku.UserServiceArgs(
+                              new ComponentName(getPackageName(), ToneService.class.getName()))
+                              .daemon(false)
+                              .processNameSuffix("tone")
+                              .version(1), connection);
+                  } catch (Throwable e) {
+                      out.setText("Error: " + e);
+                  }
+              }
+
+              private void send() {
+                  IBinder target = service;
+                  new Thread(() -> {
+                      Parcel data = Parcel.obtain();
+                      Parcel reply = Parcel.obtain();
+                      String text;
+                      try {
+                          data.writeFloat(wanted);
+                          target.transact(1, data, reply, 0);
+                          text = reply.readString();
+                      } catch (Throwable e) {
+                          text = "Error: " + e;
+                      } finally {
+                          data.recycle();
+                          reply.recycle();
+                      }
+                      String result = text;
+                      runOnUiThread(() -> out.setText(result));
+                  }).start();
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Voice1-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
